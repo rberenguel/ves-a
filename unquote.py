@@ -37,3 +37,15 @@ def unquote(string):
             append(item)
 
     return b''.join(res)
+
+
+def unquote_plus(string):
+    """Like unquote(), but also replace '+' with space for form data."""
+    if not string:
+        return b''
+    if isinstance(string, str):
+        string = string.replace('+', ' ')
+    else:
+        string = string.replace(b'+', b' ')
+    return unquote(string)
+

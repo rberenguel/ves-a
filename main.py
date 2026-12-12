@@ -1,128 +1,125 @@
+import gc
+import machine
 import network
-import usocket
-import ure
+import time
 
-from html_stuff import generate_settings_page, search_xml
-from unquote import unquote
+from dns import DEFAULT_LOCAL_HOSTS, DEFAULT_LOCAL_SUFFIXES, DEFAULT_UPSTREAMS, DNSServer
+from http_app import ServerLoop, load_redirects, save_redirects
 from ssid import ssid
 
-delete_regex = ure.compile(".*delete-([^&]*)&.*")
+LOCAL_HOSTS = DEFAULT_LOCAL_HOSTS
+LOCAL_SUFFIXES = DEFAULT_LOCAL_SUFFIXES
+UPSTREAMS = DEFAULT_UPSTREAMS
+HTTP_PORT = 80
+DNS_PORT = 53
 
-wlan = network.WLAN(network.STA_IF)
+# Hardware watchdog auto-reboots the Pico W if anything hangs for >8s.
+# Set to False temporarily if you plug into USB for interactive REPL debugging
+# (RP2040 WDT cannot be stopped after starting, so Ctrl-C will reboot after 8s).
+ENABLE_WDT = True
+WDT_TIMEOUT_MS = 8000  # RP2040 max hardware WDT timeout is 8388 ms
 
-def load_redirects():
-    redirects = {}
+
+def _set_led(led, on):
+    if led is not None:
+        try:
+            led.value(1 if on else 0)
+        except Exception:
+            pass
+
+
+def _disable_wifi_pm(wlan):
+    pm_none = getattr(network.WLAN, "PM_NONE", 0xA11140)
     try:
-        with open('redirects.txt') as f:
-            for line in f:
-                path, url = line.strip().split(' ')
-                redirects[path] = url
-    except OSError:
-        print('Error: Could not open redirects.txt')
-    return redirects
+        wlan.config(pm=pm_none)
+    except Exception as exc:
+        print("Notice: could not set Wi-Fi PM_NONE:", exc)
 
-def save_redirects(redirects):
-    with open('redirects.txt', 'w') as f:
-        for path, url in redirects.items():
-            f.write(f'{path} {url}\n')
 
-redirects = load_redirects()
-
-def start():
-    global redirects
+def connect_wifi(wlan, wdt=None, led=None):
     wlan.active(True)
-    wlan.connect(ssid["name"], ssid["password"])
+    _disable_wifi_pm(wlan)
 
     while not wlan.isconnected():
-        pass
-
-    pico_ip = wlan.ifconfig()[0]
-    print('Pico W IP address:', pico_ip)
-
-    s = usocket.socket()
-    s.bind(('', 80))
-    s.listen(5)
-
-    while True:
-        conn, addr = s.accept()
-        request_data = b''
-        content_length = 0  
-        is_post = False
-
-        # Read headers and determine content length and request method
-        while True:
-            data = conn.recv(8192)
-            if not data:
-                break
-            request_data += data
-
-            # Check for end of headers
-            if b'\r\n\r\n' in request_data:
-                header_end = request_data.find(b'\r\n\r\n')
-                headers = request_data[:header_end].decode()
-                # Check if it's a POST request
-                is_post = headers.startswith('POST')
-                
-                for line in headers.split('\r\n'):
-                    if line.startswith('Content-Length:'):
-                        content_length = int(line.split(': ')[1])
-                break
-
-        # Read the request body if it's a POST request
-        if is_post and content_length > 0:
-            while len(request_data) < header_end + 4 + content_length:  # 4 for \r\n\r\n
-                data = conn.recv(8192)
-                if not data:
-                    break
-                request_data += data
-    
-
-        request_text = request_data.decode()
-        request_lines = request_text.split('\r\n')
+        print("Connecting to Wi-Fi:", ssid["name"])
         try:
-            method, full_path, _ = request_lines[0].split(' ')
-        except Exception as e:
-            response = 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n'
+            wlan.connect(ssid["name"], ssid["password"])
+        except OSError as exc:
+            print("Wi-Fi connect error:", exc)
 
-        path = full_path.split('?')[0]
+        deadline = time.ticks_add(time.ticks_ms(), 15000)
+        led_state = False
+        while not wlan.isconnected() and time.ticks_diff(deadline, time.ticks_ms()) > 0:
+            led_state = not led_state
+            _set_led(led, led_state)
+            if wdt is not None:
+                wdt.feed()
+            time.sleep_ms(250)
 
-        print(request_data) # Just for logging purposes while connected to a computer
+        if not wlan.isconnected():
+            try:
+                wlan.disconnect()
+            except OSError:
+                pass
+            if wdt is not None:
+                wdt.feed()
+            time.sleep_ms(500)
 
-        if path == '/settings':
-            if method == 'POST':
-                body = request_text.split("\n")[-1]
-                unquoted = unquote(body).decode()
-                if unquoted.startswith("action=delete"):
-                    to_delete = "/" + delete_regex.match(unquoted).groups()[0].split("=")[1]
-                    print(to_delete)
-                    del redirects[to_delete]
-                else:
-                    assignments = unquoted.split("&")
-                    for i in range(0, len(assignments)/2):
-                        path = assignments[2*i]
-                        url = assignments[2*i+1]
-                        print(path, url)
-                        path = path.split('=')[1]
-                        if path[0] != "/":
-                            path = "/" + path
-                        url = url.split('=')[1]
-                        redirects[path] = url
-                        print(f"Path: {path}, URL: {url}") 
-                save_redirects(redirects)
+    _disable_wifi_pm(wlan)
+    _set_led(led, True)
+    pico_ip = wlan.ifconfig()[0]
+    print("Pico W IP address:", pico_ip)
+    return pico_ip
 
-            response = 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n' + generate_settings_page(redirects)
-        elif path == '/redirect_search.xml': # This can work with Safari, in theory, for custom domain search
-            # Format the XML with the actual IP address, just in case resolution is spotty
-            response = 'HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n' + search_xml
-        elif path in redirects:
-            # Redirect if found
-            redirect_url = redirects[path]
-            response = f'HTTP/1.1 302 Found\r\nLocation: {redirect_url}\r\n\r\n'
-        else:
-            # 404 if not found
-            response = 'HTTP/1.1 404 Not Found\r\n\r\n'
 
-        conn.send(response)
-        conn.close()
+def start():
+    try:
+        led = machine.Pin("LED", machine.Pin.OUT)
+    except Exception:
+        led = None
 
-start()
+    wdt = machine.WDT(timeout=WDT_TIMEOUT_MS) if ENABLE_WDT else None
+    wlan = network.WLAN(network.STA_IF)
+    pico_ip = connect_wifi(wlan, wdt=wdt, led=led)
+
+    redirects = load_redirects()
+    dns_server = DNSServer(
+        local_ip=pico_ip,
+        local_hosts=LOCAL_HOSTS,
+        local_suffixes=LOCAL_SUFFIXES,
+        upstreams=UPSTREAMS,
+        port=DNS_PORT,
+    )
+    server = ServerLoop(
+        dns_server=dns_server,
+        redirects=redirects,
+        save_fn=save_redirects,
+        http_port=HTTP_PORT,
+    )
+
+    last_wifi_check = time.ticks_ms()
+
+    def on_tick():
+        nonlocal last_wifi_check
+        if wdt is not None:
+            wdt.feed()
+        now = time.ticks_ms()
+        if time.ticks_diff(now, last_wifi_check) >= 5000:
+            last_wifi_check = now
+            if not wlan.isconnected():
+                print("Wi-Fi disconnected, reconnecting...")
+                new_ip = connect_wifi(wlan, wdt=wdt, led=led)
+                dns_server.set_local_ip(new_ip)
+                gc.collect()
+
+    server.open()
+    print("Serving HTTP on :%d (http://%s/admin) and DNS on :%d" % (HTTP_PORT, LOCAL_HOSTS[0], DNS_PORT))
+    try:
+        server.serve_forever(poll_timeout_ms=200, tick_hook=on_tick)
+    finally:
+        server.close()
+        _set_led(led, False)
+
+
+if __name__ == "__main__":
+    start()
